@@ -5,10 +5,18 @@
 
 # This Python program is intended to connect to Stratux's UDP port 4000 and translate the data into
 # SBS format.  It makes those data available on a specified TCP port (e.g., 33333). 
-# Only UAT basic and UAT long reports (978 MHz) from aircraft are translated to SBS format.  Stratux's
-# ownship and traffic reports are ignored: the traffic report mixes in 1090 targets, which VRS already
-# gets from dump1090, and every 978 target in it also arrives as a basic or long report.  FIS-B uplinks
-# are ignored too.
+# Two kinds of message are translated to SBS format:
+#   - UAT basic and UAT long reports (978 MHz) from aircraft.
+#   - Stratux's ownship report (ID 10): your own GPS position, once a second.  Keep this one.  Without it
+#     VRS shows your aircraft only when a radio happens to hear it, which on the ground is almost never
+#     (in one logged flight: no 978 reports of it on the ground, and in the air only the rebroadcasts
+#     from FAA ground stations).
+# While the ownship report is current, 978 reports of the same ICAO address are skipped.  They are those
+# rebroadcasts, slightly late, and would make your icon jump back and forth.
+#
+# Stratux's traffic report (ID 20) is ignored: it mixes in 1090 targets, which VRS already gets from
+# dump1090, and every 978 target in it also arrives as a basic or long report.  FIS-B uplinks are
+# ignored too.
 # Useful only for U.S.-based pilots.
 #
 # It is intended to allow Virtual Radar Server to run alongside Stratux and see all data including UAT,
@@ -46,7 +54,7 @@
 # This Python program is not intended to make an installation of VRS on Stratux available for
 # decisions related to aircraft operations.
 #
-# -E 2-Nov-2025
+# -E 2-Nov-2025, ownship restored 24-Dec-2026
 
 # This Python program should be run on Stratux via the crontab as a script called every minute.
 # After installing VRS and this Python program as explained above, place the script below
@@ -136,6 +144,76 @@ def deframe(data):
     return msgs
 
 #----------------------------
+def Ownship_Report(data):
+    # GDL90 ownship report (ID 10): flag + ID + 27 bytes, laid out as in the GDL90 ICD, section 3.5.1.
+
+    global SBS
+    global Ownship_ICAO
+    global Ownship_Time
+
+    SBS = ""
+
+    if len(data) < 29:
+        return
+
+    Latitude = int.from_bytes(data[6:9], "big", signed=True) * 180 / 8388608
+    Longitude = int.from_bytes(data[9:12], "big", signed=True) * 180 / 8388608
+    if Latitude == 0 and Longitude == 0:   # no position
+        return
+
+    # This is OwnshipModeS from Stratux's settings, or F00000 when that isn't set.
+    ICAO = data[3:6].hex().upper()
+
+    n = data[12]*16 + (data[13] >> 4)
+    if n == 4095:
+        Altitude = ""
+    else:
+        Altitude = n*25 - 1000
+
+    # Stratux sets the airborne bit whenever it has a GPS ground track, so it is usually set on the
+    # ground too.
+    if data[13] & 8:
+        squat = 0
+        MID = 4
+    else:
+        squat = 1
+        MID = 2
+
+    Speed_H = data[15]*16 + (data[16] >> 4)
+    if Speed_H == 4095:
+        Speed_H = ""
+
+    if data[13] & 3:
+        Heading = round(data[18]*360/256)
+    else:
+        Heading = ""
+
+    n = (data[16] & 15)*256 + data[17]
+    if n == 2048:            # not available, which is what Stratux sends
+        Speed_V = ""
+    else:
+        if n > 2048:
+            n = n - 4096
+        Speed_V = n*64
+
+    # keep only the characters a call sign can have, so nothing can break the SBS line
+    Callsign = "".join(chr(b) for b in data[20:28] if chr(b) in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+    if ICAO not in ICAOs:
+        ICAOs.append(ICAO)
+        Callsigns.append(Callsign)
+        squawks.append("")
+    AID = ICAOs.index(ICAO)
+
+    Ownship_ICAO = ICAO
+    Ownship_Time = time.monotonic()
+
+    TodaysDate=datetime.today().strftime('%Y/%m/%d')
+    TodaysTime=datetime.today().strftime('%H:%M:%S')
+
+    SBS ="MSG,%s,111,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,,,,%s" % (MID,AID, ICAO, AID, TodaysDate, TodaysTime+".000", TodaysDate, TodaysTime+".000", Callsign, Altitude, Speed_H, Heading, Latitude, Longitude, Speed_V, squawks[AID], squat)
+
+#----------------------------
 def UAT_Passthrough(data):
 
     global SBS
@@ -171,6 +249,10 @@ def UAT_Passthrough(data):
         ICAO=ICAO+"0"+hex(data[8])[2:].upper()
     else:
         ICAO=ICAO+hex(data[8])[2:].upper()
+
+    # our own aircraft, rebroadcast by a ground station: the ownship report is better while it lasts
+    if ICAO == Ownship_ICAO and time.monotonic() - Ownship_Time < OWNSHIP_HOLD:
+        return
 
     # only long payload types 1 and 3 carry the mode status; an all-zero call sign field isn't one
     if data[1]==31 and (MDB == 1 or MDB == 3) and sum(data[22:28]) > 0:
@@ -312,7 +394,7 @@ def send_output(SBS):
         print("Connection from:", str(addr))
 
 
-import socket, sys, math
+import socket, sys, math, time
 from datetime import datetime
 
 if len(sys.argv) != 3:
@@ -333,6 +415,9 @@ Callsigns=[""]
 squawks=[""]
 CurrentIndex=0
 SBS=""
+Ownship_ICAO=""
+Ownship_Time=0
+OWNSHIP_HOLD=5   # seconds without an ownship report (no GPS) before 978 reports of our own address are used
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind((UDP_IP, UDP_PORT))
@@ -350,8 +435,12 @@ print("Connection from:", str(addr))
 while True:
     data, addr = sock.recvfrom(65535) # Stratux packs several messages per packet, sometimes past 1 KB
     for msg in deframe(data):
-        if msg[1] == 31 or msg[1] == 30:   # UAT long and basic reports only
+        if msg[1] == 31 or msg[1] == 30:   # UAT long and basic reports
            UAT_Passthrough(msg)
-           if SBS != "":
-               send_output(SBS)
+        elif msg[1] == 10:                 # ownship report
+           Ownship_Report(msg)
+        else:
+           continue
+        if SBS != "":
+           send_output(SBS)
 
